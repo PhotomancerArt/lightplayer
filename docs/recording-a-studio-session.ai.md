@@ -100,6 +100,7 @@ The file is JSON Lines. Every line has `seq` (the page's own order) and `t`
 | `journal` | the device model's journal (links, identity, activities) |
 | `state`, `flow`, `pool`, `mgmt`, `sweep`, `sync`, `anomaly` | device-model transitions (as in the device-trace contract) |
 | `request` | a client request: `sent`, each `frame` of its answer (with `disposition`: `matched`, `stale`, `prior-owner`, `uncorrelated`, `server-originated`) and its `outcome` (`answered`, `failed`, `timed-out`, `cancelled`) with latency. `(conversation, id)` names one request |
+| `stall` | something held Studio's device work for a second or more: `stage` names a stage of the actor's batch (`device-records`, `access-step`, `network-step`, `project-pull`, `card-feed`, `graph`, `library`) or `page-thread` (the page's own thread did not yield), `elapsed_ms` how long, `waiting` how many device inputs sat unfolded behind it |
 | `wire` | raw bytes on a transport (`serial`, `ble`, `emu-tab`), per port and direction, base64 |
 
 ## Not captured
@@ -132,10 +133,30 @@ Not supported yet. A phone on `https://lightplayer.app` cannot post to
 http on the LAN. Recording from prod on a phone needs https or an upload
 path, which is future work.
 
+## After the fact: a session nobody recorded
+
+Studio keeps a smaller trace on every page, with no flag: the lines above
+except `request` and `wire`, for this page load and the one before it, 512 KB
+each, in `localStorage`. When something stuck and `?record=` was not on, run
+this in the page's console **before reloading twice**:
+
+```js
+lpDeviceTrace()
+```
+
+It downloads `studio-trace-<unix-ms>.jsonl`: the page load before this one, a
+`reload` line, then this one. `lp-cli record timeline <file>` reads it.
+
+- A second reload drops the older page load. If the page that stuck has been
+  reloaded once, its trace is the part before the `reload` line.
+- A connected board's own log lines fill 512 KB in a few minutes, so a long
+  session keeps its end, not its start.
+- A card that sat on "Identifying" with a board that was fine: look for
+  `stall` lines, and for a stretch where `command` lines keep arriving and
+  `journal` lines do not
+  (`docs/defects/2026-12-19-device-inputs-wait-behind-a-slow-batch.ai.md`).
+
 ## Also
 
-- Studio still keeps its smaller device trace in `localStorage` (the current
-  session, and the one before the last refresh), whether or not `?record=`
-  is on.
 - Scripts that drive Studio (`scripts/device-scenario.mjs`,
   `scripts/emu/emulated-lane.mjs`) use the same flag with their own receiver.
