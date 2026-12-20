@@ -365,6 +365,12 @@ fn describe_record(kind: &str, record: &Map<String, Value>) -> String {
             preview(s("message"))
         ),
         "toast" => format!("TOAST    [{}] {}", s("level"), preview(s("message"))),
+        "stall" => format!(
+            "STALL    {} held device work {} ({} device input(s) waiting)",
+            s("stage"),
+            millis(record.get("elapsed_ms")),
+            u64_field(record, "waiting")
+        ),
         "journal" => format!("JOURNAL  {}  {}", s("scope"), preview(s("entry"))),
         "request" => describe_request(record),
         "state" => {

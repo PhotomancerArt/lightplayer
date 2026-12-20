@@ -187,6 +187,92 @@ pub(crate) fn install(controller: &mut StudioController) {
         };
         on_line(line);
     });
+    install_trace_export();
+    install_page_stall_watch();
+}
+
+/// Put `window.lpDeviceTrace()` on every page: it downloads the saved trace
+/// (the page load before this one, then this one) as
+/// `studio-trace-<unix-ms>.jsonl`, which `lp-cli record timeline` reads, and
+/// returns its length. No flag: the session worth reading is the one nobody
+/// knew to record.
+#[cfg(target_arch = "wasm32")]
+fn install_trace_export() {
+    use wasm_bindgen::prelude::*;
+
+    let download = Closure::<dyn Fn() -> f64>::new(|| {
+        let previous = read_storage(PREVIOUS_STORAGE_KEY).unwrap_or_default();
+        let text = TRACE.with(|trace| {
+            crate::record_sink::trace_export(
+                &previous,
+                crate::web_app::now_secs(),
+                &trace.borrow().lines,
+            )
+        });
+        let name = format!("studio-trace-{}.jsonl", js_sys::Date::now() as u64);
+        if let Err(error) = crate::app::home::package_export::trigger_download(
+            &name,
+            "application/x-ndjson",
+            text.as_bytes(),
+        ) {
+            log::warn!("device trace download failed: {error:?}");
+        }
+        text.len() as f64
+    });
+    if let Some(window) = web_sys::window() {
+        let _ = js_sys::Reflect::set(&window, &"lpDeviceTrace".into(), download.as_ref());
+    }
+    // The page lives as long as the function does.
+    download.forget();
+}
+
+/// Watch the page's own thread: a 250 ms timer that fires a second or more
+/// late means something ran on it that long without yielding, and every
+/// board's link waited meanwhile. Recorded as a `page-thread` stall. A
+/// hidden tab's timers are throttled by the browser, so a gap that touched
+/// a hidden stretch is not counted.
+#[cfg(target_arch = "wasm32")]
+fn install_page_stall_watch() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::prelude::*;
+
+    const PERIOD_MS: u32 = 250;
+    let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+        return;
+    };
+    let was_hidden = Rc::new(Cell::new(document.hidden()));
+    let on_visibility = Closure::<dyn Fn()>::new({
+        let was_hidden = Rc::clone(&was_hidden);
+        let document = document.clone();
+        move || {
+            if document.hidden() {
+                was_hidden.set(true);
+            }
+        }
+    });
+    let _ = document.add_event_listener_with_callback(
+        "visibilitychange",
+        on_visibility.as_ref().unchecked_ref(),
+    );
+    on_visibility.forget();
+
+    let last = Cell::new(js_sys::Date::now());
+    gloo_timers::callback::Interval::new(PERIOD_MS, move || {
+        let now = js_sys::Date::now();
+        let late = crate::record_sink::page_stall_ms(last.get(), now, f64::from(PERIOD_MS));
+        last.set(now);
+        let hidden = was_hidden.replace(document.hidden());
+        if let (Some(elapsed_ms), false) = (late, hidden) {
+            record(DeviceEventKind::Stall {
+                stage: "page-thread".to_string(),
+                elapsed_ms,
+                waiting: 0,
+            });
+        }
+    })
+    .forget();
 }
 
 #[cfg(not(target_arch = "wasm32"))]

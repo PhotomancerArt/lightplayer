@@ -2,7 +2,7 @@
 // the P3 spec: tick coalescing, action-preempts-passive, recovery-preempts-
 // foreground, change-gating, backoff-after-failure, Focus-no-read, log-ring-wrap.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -759,6 +759,57 @@ fn sent_commands_and_action_outcomes_reach_the_device_event_log() {
         )),
         "the Focus action's outcome is recorded: {seen:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Session recorder: a stage of a batch that holds the actor for a second or
+// more is named in the trace; a quick one is not.
+// ---------------------------------------------------------------------------
+#[test]
+fn a_slow_batch_stage_is_named_in_the_device_event_log() {
+    fn stalls(step_secs: f64) -> Vec<(String, f64, usize)> {
+        // Every reading of the clock is `step_secs` after the one before, so
+        // each stage appears to have taken at least that long.
+        let now = Rc::new(Cell::new(0.0));
+        let mut controller = StudioController::new({
+            let now = Rc::clone(&now);
+            move || {
+                now.set(now.get() + step_secs);
+                now.get()
+            }
+        });
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        controller.set_on_device_event({
+            let seen = Rc::clone(&seen);
+            move |record| seen.borrow_mut().push(record.kind.clone())
+        });
+        let (actor, studio_handle) = StudioActor::new(controller, immediate_timer());
+        let StudioHandle { tx, view: _view, .. } = studio_handle;
+        tx.send(StudioCommand::Shutdown);
+        drive(actor.run());
+        let seen = seen.borrow();
+        seen.iter()
+            .filter_map(|kind| match kind {
+                crate::DeviceEventKind::Stall {
+                    stage,
+                    elapsed_ms,
+                    waiting,
+                } => Some((stage.clone(), *elapsed_ms, *waiting)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    let slow = stalls(2.0);
+    for stage in ["device-records", "library"] {
+        let (_, elapsed_ms, waiting) = slow
+            .iter()
+            .find(|(name, ..)| name == stage)
+            .unwrap_or_else(|| panic!("{stage} is named: {slow:?}"));
+        assert!(*elapsed_ms >= 2000.0, "{stage} took {elapsed_ms} ms");
+        assert_eq!(*waiting, 0, "nothing was queued behind {stage}");
+    }
+    assert_eq!(stalls(0.001), Vec::new(), "a quick batch records no stall");
 }
 
 // ---------------------------------------------------------------------------
