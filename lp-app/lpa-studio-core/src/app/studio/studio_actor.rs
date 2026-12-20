@@ -55,6 +55,11 @@ use crate::{
     UiLogDraft, UiLogLevel, UiLogOrigin, UiStudioView, UxUpdate, UxUpdateSink,
 };
 
+/// How long one awaited stage of a batch may hold the actor before the
+/// trace says so ([`StudioActor::note_stage`]). A healthy stage is tens of
+/// milliseconds; a second is already a card the user watches not move.
+const ACTOR_STALL_MS: f64 = 1000.0;
+
 /// The surface the UI holds after spawning the actor: a sender for commands, a
 /// receiver for change-gated view snapshots, and a read-only cell carrying the
 /// delay the UI timer should wait before the next `RefreshTick`. This is the
@@ -378,7 +383,9 @@ where
             }
         }
         // The one asynchronous half: registry writes the folds asked for.
+        let stage = self.stage_started();
         self.controller.settle_device_records().await;
+        self.note_stage("device-records", stage);
         let acted = !plan.actions.is_empty();
         for action in plan.actions {
             self.run_action(action).await;
@@ -392,9 +399,13 @@ where
         }
         // A login step parked because the editor lens holds that board.s
         // wire runs through the lens.s own client (BLE M6).
+        let stage = self.stage_started();
         self.controller.run_access_lens_step().await;
+        self.note_stage("access-step", stage);
         // The same for a Wi‑Fi step.
+        let stage = self.stage_started();
         self.controller.run_network_lens_step().await;
+        self.note_stage("network-step", stage);
         if plan.tick {
             // One tick command fans into the lens-bound project pull plus
             // the slow per-session status heartbeats. Heartbeats issue no
@@ -408,21 +419,29 @@ where
             // are promoted for this tick, so a drag cannot freeze the
             // project preview and the runtime cards' ▶ feeds independently.
             let standing = self.passive_standing();
+            let stage = self.stage_started();
             let refresh_preempted = self.run_refresh_tick(standing).await;
+            self.note_stage("project-pull", stage);
             self.controller.run_due_heartbeats();
             // LAST in the tick: the card frame feed is a picture, and
             // nothing structural should wait behind one. A no-op unless a
             // card is showing its ▶ tab on a running runtime.
+            let stage = self.stage_started();
             let feed_preempted = self.run_card_feed_tick(standing).await;
+            self.note_stage("card-feed", stage);
             self.note_passive_run_end(refresh_preempted || feed_preempted);
         }
         // The Graph: open the project on it, or bring it back in step with
         // its files, while it is the place.
+        let stage = self.stage_started();
         self.controller.settle_graph().await;
+        self.note_stage("graph", stage);
         // Re-hydrate the gallery / release closed projects' locks when due
         // (attach or LibraryChanged with no action in the batch; actions
         // settle inside dispatch).
+        let stage = self.stage_started();
         self.controller.settle_library().await;
+        self.note_stage("library", stage);
 
         self.emit_if_changed();
         self.publish_refresh_delay();
@@ -524,6 +543,46 @@ where
                 self.controller_log(UiLogDraft::from_error(error));
             }
         }
+    }
+
+    /// The recorder's clock at the start of one awaited stage of a batch.
+    fn stage_started(&self) -> f64 {
+        self.controller.device_event_recorder().now()
+    }
+
+    /// Write a [`DeviceEventKind::Stall`] when the stage that began at
+    /// `started` held the actor for [`ACTOR_STALL_MS`] or more.
+    ///
+    /// The actor runs one batch at a time, and device inputs are folded at
+    /// the start of a batch: a slow await anywhere in one keeps every link
+    /// event, and every identify deadline, queued behind it. The trace then
+    /// shows a card that reads "Identifying" and nothing else, which is how
+    /// a 13 s wait at page load looked on 2026-12-19
+    /// (docs/defects/2026-12-19-device-inputs-wait-behind-a-slow-batch.ai.md).
+    /// This names the stage and counts what waited.
+    ///
+    /// [`DeviceEventKind::Stall`]: crate::DeviceEventKind::Stall
+    fn note_stage(&self, stage: &'static str, started: f64) {
+        let recorder = self.controller.device_event_recorder();
+        let elapsed_ms = (recorder.now() - started) * 1000.0;
+        if elapsed_ms < ACTOR_STALL_MS {
+            return;
+        }
+        let waiting = self.commands.count_matching(|command| {
+            matches!(
+                command,
+                StudioCommand::Device(_) | StudioCommand::DeviceHotplug(_)
+            )
+        });
+        recorder.record(
+            None,
+            None,
+            crate::DeviceEventKind::Stall {
+                stage: stage.to_string(),
+                elapsed_ms,
+                waiting,
+            },
+        );
     }
 
     /// The standing this tick's passive work holds: promoted once a gesture

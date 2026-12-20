@@ -130,6 +130,18 @@ impl CommandReceiver {
         self.inner.borrow().items.iter().any(predicate)
     }
 
+    /// How many currently-queued commands satisfy `predicate`, without
+    /// consuming anything. The actor's stall record counts the device inputs
+    /// waiting behind a slow stage with it.
+    pub fn count_matching(&self, predicate: impl Fn(&StudioCommand) -> bool) -> usize {
+        self.inner
+            .borrow()
+            .items
+            .iter()
+            .filter(|command| predicate(command))
+            .count()
+    }
+
     /// Take every queued command `predicate` picks, in queue order, leaving
     /// the rest queued in theirs. The actor uses it to fold what a link said
     /// during a pull (its device inputs) before judging the pull, instead of

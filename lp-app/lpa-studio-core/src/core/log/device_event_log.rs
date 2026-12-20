@@ -142,6 +142,17 @@ pub enum DeviceEventKind {
     /// A toast line was shown (web edge): `level` is `info` or `warn`.
     /// Additive.
     Toast { level: String, message: String },
+    /// Something held the page's one thread of device work for a second or
+    /// more: a stage of the actor's batch (`device-records`, `project-pull`,
+    /// `library`, …) or the page's own thread (`page-thread`, web edge).
+    /// `waiting` is how many device inputs sat unfolded behind it — while
+    /// they wait, a board that has already said hello still reads
+    /// "Identifying". Additive.
+    Stall {
+        stage: String,
+        elapsed_ms: f64,
+        waiting: usize,
+    },
 }
 
 impl DeviceEventKind {
@@ -267,6 +278,16 @@ impl Serialize for DeviceEventRecord {
                 map.serialize_entry("kind", "toast")?;
                 map.serialize_entry("level", level)?;
                 map.serialize_entry("message", message)?;
+            }
+            DeviceEventKind::Stall {
+                stage,
+                elapsed_ms,
+                waiting,
+            } => {
+                map.serialize_entry("kind", "stall")?;
+                map.serialize_entry("stage", stage)?;
+                map.serialize_entry("elapsed_ms", elapsed_ms)?;
+                map.serialize_entry("waiting", waiting)?;
             }
         }
         map.end()
