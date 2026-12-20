@@ -117,6 +117,39 @@ pub fn with_seq(line: &str, seq: u64) -> String {
     }
 }
 
+/// The file `lpDeviceTrace()` downloads: the page load before this one (as
+/// it was persisted), a `reload` line stamped `now`, then this page load's
+/// lines. One file, because a browser asks before a page's second download
+/// and the older trace is the one a stuck session is in.
+pub fn trace_export(previous: &str, now: f64, current: &[String]) -> String {
+    let mut out = String::with_capacity(
+        previous.len() + 64 + current.iter().map(|line| line.len() + 1).sum::<usize>(),
+    );
+    let previous = previous.trim_end_matches('\n');
+    if !previous.is_empty() {
+        out.push_str(previous);
+        out.push('\n');
+    }
+    out.push_str(&format!("{{\"t\":{now},\"kind\":\"reload\"}}\n"));
+    for line in current {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// How late a timer of `period_ms` fired, when the page's thread was busy
+/// for a whole [`PAGE_STALL_MS`] or more past it: the `page-thread` stall
+/// the trace records. `None` for an ordinary tick, and for a clock that
+/// went backwards.
+pub fn page_stall_ms(last_ms: f64, now_ms: f64, period_ms: f64) -> Option<f64> {
+    let late = now_ms - last_ms - period_ms;
+    (late >= PAGE_STALL_MS).then_some(late)
+}
+
+/// How late the page's watch timer must fire before the trace says so.
+pub const PAGE_STALL_MS: f64 = 1000.0;
+
 /// What the `session` line says about the page that recorded.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionFacts {
@@ -288,5 +321,26 @@ mod tests {
             session_id(&[0, 1, 0xab, 0xff, 2, 3, 4, 5, 6]),
             "0001abff02030405"
         );
+    }
+
+    #[test]
+    fn the_export_is_the_previous_load_a_reload_line_then_this_one() {
+        let current = vec!["{\"t\":3,\"kind\":\"route\"}".to_string()];
+        assert_eq!(
+            trace_export("{\"t\":1,\"kind\":\"open\"}\n", 2.5, &current),
+            "{\"t\":1,\"kind\":\"open\"}\n{\"t\":2.5,\"kind\":\"reload\"}\n{\"t\":3,\"kind\":\"route\"}\n"
+        );
+        assert_eq!(
+            trace_export("", 2.5, &[]),
+            "{\"t\":2.5,\"kind\":\"reload\"}\n"
+        );
+    }
+
+    #[test]
+    fn a_timer_a_second_late_is_a_page_stall_and_an_ordinary_tick_is_not() {
+        assert_eq!(page_stall_ms(0.0, 260.0, 250.0), None);
+        assert_eq!(page_stall_ms(0.0, 1249.0, 250.0), None);
+        assert_eq!(page_stall_ms(0.0, 13_250.0, 250.0), Some(13_000.0));
+        assert_eq!(page_stall_ms(500.0, 100.0, 250.0), None);
     }
 }
